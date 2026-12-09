@@ -239,6 +239,14 @@ class Pacer(threading.Thread):
                         tx_stats[self.idx].errors += 1
 
 
+follow_wake = threading.Event()   # set by every ArtPollReply: lets follow_loop react at once
+
+
+def poll_interval():
+    """Poll faster while any route follows a device, so a Wi-Fi <-> Ethernet switch is noticed within about a second."""
+    return 1.0 if any(r.get("follow") and r.get("follow_key") for r in cfg["routes"]) else 3.0
+
+
 def parse_reply(d, src):
     if len(d) < 207:
         return
@@ -284,6 +292,7 @@ def parse_reply(d, src):
                                       "link": link, "rssi": rssi, "bars": bars,
                                       "net": net, "sub": sub, "uni": u, "addr": (net << 8) | (sub << 4) | u,
                                       "last": now}
+    follow_wake.set()
 
 
 def local_ips():
@@ -440,7 +449,7 @@ def poll_loop():
                     (anysock or tx).sendto(POLL, (t, PORT))
                 except OSError:
                     pass
-        time.sleep(3)
+        time.sleep(poll_interval())
 
 
 def ping_ok(ip):
@@ -486,6 +495,7 @@ def follow_once():
     age = {ip: now - t for ip, t in newest.items()}
     alive = {ip: a < tmo or (cfg.get("ping_check", True) and now - ping_seen.get(ip, 0) < tmo) for ip, a in age.items()}
     changed = False
+    pi = poll_interval()
     for r in cfg["routes"]:
         mode, key = r.get("follow", ""), r.get("follow_key", "")
         if not mode or not key:
@@ -493,15 +503,15 @@ def follow_once():
         match = (lambda d: d.get("mac") == key) if mode == "mac" else (lambda d: key in (d.get("name"), d.get("long")))
         cur = r["dst_ip"]
         cur_ok = any(match(d) for d in by_ip.get(cur, []))           # is the device still the one at this address?
-        if cur_ok and age.get(cur, 1e9) < 6:                          # it is announcing right now: stay
-            continue
-        if now - (r.get("follow_last") or {}).get("t", 0) < 30:       # no ping-pong between two connections
-            continue
         cands = sorted((age[ip], ip) for ip in by_ip if ip != cur and alive.get(ip) and any(match(d) for d in by_ip[ip]))
         if not cands:
             continue
         a, ip = cands[0]
-        if cur_ok and alive.get(cur) and a >= 4:                      # both reachable and the other is not clearly the live one
+        # Both addresses answer the same poll within milliseconds, so a real switch shows as: the old address missed
+        # at least one poll while the new one just answered. Wait for that (about one poll interval), no more.
+        if cur_ok and age.get(cur, 1e9) < a + pi + 0.8:
+            continue
+        if now - (r.get("follow_last") or {}).get("t", 0) < (5 if mode == "mac" else 30):   # no ping-pong between two connections
             continue
         r["follow_last"] = {"from": cur, "t": int(now)}
         r["dst_ip"] = ip                                              # the routing table shares this dict: effective at once
@@ -513,7 +523,9 @@ def follow_once():
 
 def follow_loop():
     while True:
-        time.sleep(2)
+        follow_wake.wait(0.5)
+        follow_wake.clear()
+        time.sleep(0.05)        # let the other ports' replies of the same poll arrive first
         try:
             follow_once()
         except Exception as e:
