@@ -253,6 +253,18 @@ def parse_reply(d, src):
     dhcp = bool(st2 & 0x02) if st2 & 0x04 else None
     mac = ":".join(f"{b:02x}" for b in d[201:207])
     bind = d[211] if len(d) > 211 else 0
+    link, rssi, bars = "", None, None                    # link type and Wi-Fi level from the NodeReport text
+    m = re.search(r"\b(WiFi|ETH|AP)\b", report)
+    if m:
+        link = m.group(1)
+    elif "no link" in report:
+        link = "none"
+    m = re.search(r"(-?\d+)\s*dBm", report)
+    if m:
+        rssi = int(m.group(1))
+    m = re.search(r"\b(\d)/4\b", report)
+    if m:
+        bars = int(m.group(1))
     now = time.time()
     with lock:
         rs = reply_stats.setdefault(ip, {"count": 0, "last": 0.0, "gaps": deque(maxlen=20)})
@@ -269,6 +281,7 @@ def parse_reply(d, src):
             else:
                 continue
             devices[(ip, bind, k)] = {"ip": ip, "name": name, "bind": bind, "mode": mode, "mac": mac, "long": long, "report": report, "dhcp": dhcp,
+                                      "link": link, "rssi": rssi, "bars": bars,
                                       "net": net, "sub": sub, "uni": u, "addr": (net << 8) | (sub << 4) | u,
                                       "last": now}
 
@@ -1377,7 +1390,19 @@ def state(errors=None):
             d = dict(v, age=round(age, 1), online=bool(via), via=via,
                      every=round(sum(gaps) / len(gaps), 1) if gaps else 0)
             d.pop("last")
+            d["port"] = k[2]
             devs.append(d)
+        groups = {}
+        for d in devs:                                   # one node that switched Wi-Fi <-> Ethernet keeps its MAC
+            if d.get("mac") and d["mac"] != "00:00:00:00:00:00":
+                groups.setdefault((d["mac"], d["bind"], d["port"]), []).append(d)
+        rank = {"ETH": 2, "WiFi": 1}
+        for g in groups.values():
+            if len(g) < 2:
+                continue
+            best = min(g, key=lambda x: (x["age"] >= 6, -rank.get(x["link"], 0) if x["age"] < 6 else x["age"], x["age"]))
+            for x in g:
+                x["dup"] = x is not best
         ifs = sorted({"0.0.0.0", "127.0.0.1"} | set(cached_local_ips()) | {rc.iface for rc in receivers}
                      | {r["src_ip"] for r in cfg["routes"]},
                      key=lambda ip: [int(x) if x.isdigit() else 0 for x in ip.split(".")])
@@ -2122,6 +2147,7 @@ i.d{display:inline-block;vertical-align:middle}.st{display:inline-flex;align-ite
 .r{display:flex;gap:28px;flex-wrap:wrap}.r div{display:flex;flex-direction:column}
 .n{font-size:34px;font-weight:650;font-variant-numeric:tabular-nums;line-height:1.05}
 .u{color:var(--dim);font-size:13px}.bad{color:var(--bad)}.dim{color:var(--dim)}
+:root{--ok:#1f8f4e}@media(prefers-color-scheme:dark){:root{--ok:#4cd07d}}.gr{color:var(--ok)}
 label{display:inline-flex;flex-direction:column;margin:8px 12px 0 0;font-size:13px;color:var(--dim)}
 input,select{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:5px 7px;width:76px}
 input.w{width:140px}select.w{width:180px}.sp{display:inline-flex;align-items:stretch}.sp input.un{width:62px;padding:5px 4px;border-top-right-radius:0;border-bottom-right-radius:0;border-right:0}
@@ -2171,6 +2197,14 @@ const parseU=t=>{t=String(t).trim();const m=t.match(/^(\d+)\s*[:.\/-]\s*(\d+)\s*
 let routeOpen=[],routes=[],devs=[],ifaces=['0.0.0.0','127.0.0.1'],devSig='',rxSig='',presetSig='',presets=[],player=null;
 const esc=t=>String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const setH=(id,h)=>{const e=$(id);if(e.dataset.h!==h){e.dataset.h=h;e.innerHTML=h}};
+const linkBadge=d=>{
+ if(!d.link||!d.online)return '';
+ if(d.link=='WiFi'){
+  const b=d.bars==null?0:d.bars,cls=(b<=1||(d.rssi!=null&&d.rssi<-80))?'bad':b==2?'w2':'gr';
+  return '<span class="'+cls+'" title="Wi-Fi signal">\u21c5 WiFi '+(d.rssi!=null?d.rssi+' dBm ':'')+'\u25CF'.repeat(b)+'\u25CB'.repeat(Math.max(0,4-b))+'</span>'}
+ if(d.link=='ETH')return '<span class=gr>\u2194 Ethernet</span>';
+ if(d.link=='AP')return '<span class=w2>AP (own network)</span>';
+ return '<span class=bad>no link</span>'};
 const ifOpts=cur=>(ifaces.includes(cur)?ifaces:[...ifaces,cur]).map(v=>`<option value="${v}" ${v==cur?'selected':''}>${v=='0.0.0.0'?'0.0.0.0 (any interface)':v}</option>`).join('')+'<option value="__custom">Other IP\u2026</option>';
 function setIf(i,el){let v=el.value;if(v=='__custom'){v=(prompt('Source interface IP (e.g. 2.0.0.1)',routes[i].src_ip)||'').trim();if(!v){el.innerHTML=ifOpts(routes[i].src_ip);return}}routes[i].src_ip=v;el.innerHTML=ifOpts(v)}
 const card=(r,i)=>`<div class=p><h2><span class=d id=d${i}></span><input class=t size="${Math.max(6,(r.name||'Route '+(i+1)).length)}" oninput="this.size=Math.max(6,this.value.length||this.placeholder.length)" placeholder="Route ${i+1}" title="Rename route" value="${(r.name||'').replace(/"/g,'&quot;')}" onchange="routes[${i}].name=this.value.trim()"> <span class=u id=m${i}></span>
@@ -2242,6 +2276,7 @@ async function poll(){try{
   else if(m.length)nm.innerHTML='<b>'+m[0].name+'</b> <span class=w2>\u2014 no port with universe '+fmtU(r.dst_universe)+' on this node (has: '+fmtUs(m.map(d=>d.addr))+')</span>';
   else if(k.length)nm.innerHTML='<b>'+k[0].name+'</b> <span class=bad>offline, last seen '+Math.round(Math.min(...k.map(d=>d.age)))+' s ago</span>';
   else nm.innerHTML=r.dst_name?'<b>'+r.dst_name+'</b> <span class=u>(offline / not discovered)</span>':'<span class=u>not discovered</span>';
+  if(m.length){const lb=linkBadge(m[0]);if(lb)nm.innerHTML+=' &middot; '+lb}
   if(r.follow&&r.follow_key){const fl=r.follow_last||{},mins=fl.t?Math.round((Date.now()/1000-fl.t)/60):null;
    nm.innerHTML+=' <span class=u>\u21bb follows '+esc(r.follow_key)+(fl.from&&mins!==null&&mins<1440?' \u00b7 moved from '+fl.from+' '+(mins<1?'just now':mins+' min ago'):'')+'</span>'}
   if(/^\d+\.\d+\.\d+\.\d+$/.test(r.dst_ip)){w.href='http://'+r.dst_ip+'/';w.style.display=''}else w.style.display='none';
@@ -2260,9 +2295,9 @@ async function poll(){try{
   $('d'+i).className='d'+(!en?'':(inSt=='err'||outSt=='err')?' err':t.out>0?' on':'');
   $('m'+i).textContent=r.src_ip+' u'+fmtU(r.src_universe)+' \u2192 '+r.dst_ip+' u'+fmtU(r.dst_universe)+' \u00b7 '+(r.fps?(r.cap!==false?'max ':'')+r.fps+' fps':'as received')});
  devs=s.devices;
-const sig=devs.map(d=>d.ip+'/'+d.bind+'/'+d.name+'/'+d.mode+'/'+d.addr).join('|')+UF();
- if(sig!==devSig){devSig=sig;$('dv').innerHTML=devs.map((d,i)=>`<div class=row id=dr${i}><i class=d id=dd${i}></i><b>${d.name}</b><span>${d.ip}</span><span class=g>#${d.bind} ${d.mode} ${fmtU(d.addr)} \u00b7 <span id=da${i}></span></span><span class=bs><a class=s href="http://${d.ip}/" target=_blank rel=noopener>Web UI \u2197</a>${d.mode=='OUT'?`<button class="sec s" onclick="addFrom(${i})">+ route</button>`:''}</span><span class=u id=dn${i} style="flex-basis:100%;display:none"></span></div>`).join('')||'<span class=u>no nodes found yet</span>'}
- devs.forEach((d,i)=>{const e=$('dd'+i);if(!e)return;e.className='d '+(d.online?'on':'err');$('dr'+i).style.opacity=d.online?'':'.5';const da=$('da'+i);da.textContent=Math.round(d.age)+'s'+(d.via=='ping'?' \u00b7 ping':'')+(d.every?' \u00b7 every '+Math.max(1,Math.round(d.every))+'s':'');da.title='Last seen '+Math.round(d.age)+' s ago'+(d.via=='ping'?'; answers ping but not ArtPoll':'')+(d.every?'; announces itself about every '+d.every+' s':'');
+const sig=devs.map(d=>d.ip+'/'+d.bind+'/'+d.name+'/'+d.mode+'/'+d.addr+(d.dup?'/dup':'')).join('|')+UF();
+ if(sig!==devSig){devSig=sig;$('dv').innerHTML=devs.map((d,i)=>d.dup?'':`<div class=row id=dr${i}><i class=d id=dd${i}></i><b>${d.name}</b><span>${d.ip}</span><span class=g>#${d.bind} ${d.mode} ${fmtU(d.addr)} \u00b7 <span id=da${i}></span></span><span id=dl${i} class=u></span><span class=bs><a class=s href="http://${d.ip}/" target=_blank rel=noopener>Web UI \u2197</a>${d.mode=='OUT'?`<button class="sec s" onclick="addFrom(${i})">+ route</button>`:''}</span><span class=u id=dn${i} style="flex-basis:100%;display:none"></span></div>`).join('')||'<span class=u>no nodes found yet</span>'}
+ devs.forEach((d,i)=>{const e=$('dd'+i);if(!e)return;const dl=$('dl'+i);if(dl)dl.innerHTML=linkBadge(d);e.className='d '+(d.online?'on':'err');$('dr'+i).style.opacity=d.online?'':'.5';const da=$('da'+i);da.textContent=Math.round(d.age)+'s'+(d.via=='ping'?' \u00b7 ping':'')+(d.every?' \u00b7 every '+Math.max(1,Math.round(d.every))+'s':'');da.title='Last seen '+Math.round(d.age)+' s ago'+(d.via=='ping'?'; answers ping but not ArtPoll':'')+(d.every?'; announces itself about every '+d.every+' s':'');
   const dn=$('dn'+i);if(dn){const pp=[];if(ND()){if(d.long&&d.long!==d.name)pp.push(d.long);if(d.report)pp.push(d.report);if(d.dhcp!==null&&d.dhcp!==undefined)pp.push(d.dhcp?'DHCP':'static IP')}dn.textContent=pp.join(' \u00b7 ');dn.style.display=pp.length?'':'none'}});
  setH('dvl',[...new Map(devs.map(d=>[d.ip,d.name])).entries()].map(([ip,n])=>`<option value="${ip}" label="${n}">`).join(''));
  if(JSON.stringify(s.ifaces)!==JSON.stringify(ifaces)&&!(document.activeElement&&document.activeElement.tagName=='SELECT')){ifaces=s.ifaces;routes.forEach((r,i)=>{const el=$('si'+i);if(el)el.innerHTML=ifOpts(r.src_ip)})}
