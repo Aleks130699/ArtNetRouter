@@ -24,6 +24,7 @@ The core is a single Python file and uses only the standard library.
 **Presets, recording and shows**
 - Snapshot the current DMX state of chosen universes as a preset and play it back with an optional fade.
 - Record incoming Art-Net together with a music file (mp3 or wav) and play the show back, with loop and transitions.
+- Record only a chosen channel range (for example channels 1 to 16). With **Add layer**, a recording plays with its music while you record another device on other channels. Every layer is kept separately and listed with its channels and universes, so any layer can be switched off, renamed or deleted later. The layer and the show start together on the first change in the layer's channels.
 - A player can either replace live input or act only as a backup that takes over when the live input goes silent (the delay is configurable).
 - Export and import shows as a zip file.
 
