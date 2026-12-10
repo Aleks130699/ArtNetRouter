@@ -30,7 +30,9 @@ The core is a single Python file and uses only the standard library.
 **Web interface and system integration**
 - Web UI on `127.0.0.1:8080` by default. It can be opened to the whole network, with an optional password for other devices. This PC never needs the password.
 - Optional tray icon (open the UI, start with Windows, quit).
-- Network helpers: add or remove IP addresses on adapters from the UI (Windows, asks for administrator rights).
+- Network helpers (Windows, asks for administrator rights):
+  - Add or remove extra IP addresses on existing adapters from the UI.
+  - Create and remove **Microsoft loopback adapters** with a chosen name, IP and prefix. This gives you virtual Art-Net interfaces on the same PC, for example to run software that must send to a separate address. Created adapters are added to the router's interface list and can be removed again from the UI, but only the ones created by the router.
 - Only one copy can run at a time.
 
 ## Requirements
@@ -39,6 +41,7 @@ The core is a single Python file and uses only the standard library.
 - No packages are needed for the core.
 - Optional: `pip install pystray pillow` for the tray icon.
 - Windows is the main target. Music playback, adapter management and autostart use Windows features.
+- Creating loopback adapters needs administrator rights and internet access the first time, because it installs the `LoopbackAdapter` PowerShell Gallery module.
 
 ## Quick start
 
@@ -77,3 +80,5 @@ This is what the ESP32 and ESP8266 Art-Net DMX node firmware sends. Nodes with a
 When network access is enabled, anyone who can open the page can control everything the router does. Set a password on a shared network.
 
 ## License
+
+Add a license of your choice.
