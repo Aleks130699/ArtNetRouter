@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 6454
 FAILOVER_S = 2.0  # default: backup mode takes over when live input was silent this long (config: failover_s)
+RX_HIDE_S = 30.0  # incoming universes/senders silent this long disappear from the list
 HOLD_S = 3.0      # fixed-rate routes keep repeating the last frame this long after input stops
 FROZEN = getattr(sys, "frozen", False)   # True when running as the packed .exe
 APP_NAME = "ArtNetRouter"
@@ -50,6 +51,7 @@ latest = {}       # route_idx -> (frame, timestamp)  for fixed-rate routes
 reply_stats = {}  # node ip -> {count, last, gaps}: how often a node really announces itself
 ping_seen = {}    # node ip -> time of the last answered ping
 devices = {}      # (ip, bind_index, port_idx) -> discovered node port
+sender_names = {} # ip -> name from any ArtPollReply (also controllers that have no ports), shown for incoming Art-Net
 receivers, pacers = [], []
 presets = []       # snapshots: {id, name, created, frames: {universe: base64 DMX data}}
 player = {"thread": None, "id": None, "name": "", "fps": 30, "unis": [], "override": True,
@@ -197,7 +199,7 @@ class Receiver(threading.Thread):
                 st.hit(now); st.src = addr[0]; st.preview = list(data[18:26])
                 st.frame = frame
                 ss = rx_src.setdefault((self.iface, uni, addr[0]), Stat())
-                ss.hit(now); ss.src = addr[0]; ss.frame = frame
+                ss.hit(now); ss.src = addr[0]; ss.frame = frame; ss.preview = list(data[18:26])
                 routes = table.get((self.iface, uni), ())
             if recorder.active:
                 recorder.feed(self.iface, uni, frame, addr[0])
@@ -275,6 +277,8 @@ def parse_reply(d, src):
         bars = int(m.group(1))
     now = time.time()
     with lock:
+        for a in {ip, src}:
+            sender_names[a] = name or long
         rs = reply_stats.setdefault(ip, {"count": 0, "last": 0.0, "gaps": deque(maxlen=20)})
         if rs["last"] and now - rs["last"] > 0.3:       # several replies to one poll (one per port) are not a gap
             rs["gaps"].append(now - rs["last"])
@@ -1379,10 +1383,14 @@ def state(errors=None):
     with lock:
         snd = {}
         for (ifc, u, src), ss in rx_src.items():
-            snd.setdefault((ifc, u), []).append({"src": src, "fps": ss.fps(now), "age": round(now - ss.last, 1)})
-        rx = [{"iface": k[0], "uni": k[1], "src": s.src, "fps": s.fps(now), "count": s.count,
+            if now - ss.last > RX_HIDE_S:
+                continue
+            snd.setdefault((ifc, u), []).append({"src": src, "name": sender_names.get(src, ""), "fps": ss.fps(now), "count": ss.count,
+                                                "ch": ss.preview, "age": round(now - ss.last, 1)})
+        rx = [{"iface": k[0], "uni": k[1], "src": s.src, "name": sender_names.get(s.src, ""), "fps": s.fps(now), "count": s.count,
                "age": round(now - s.last, 1), "ch": s.preview,
-               "senders": sorted(snd.get(k, []), key=lambda d: d["src"])} for k, s in sorted(rx_stats.items())]
+               "senders": sorted(snd.get(k, []), key=lambda d: d["src"])} for k, s in sorted(rx_stats.items())
+              if now - s.last <= RX_HIDE_S]
         txl = []
         for i, r in enumerate(cfg["routes"]):
             s = tx_stats.get(i)
@@ -1803,7 +1811,7 @@ async function attachF(inp){const f=inp.files[0],id=inp.dataset.rid;if(!f)return
 async function poll(){try{
  const s=await(await fetch('/api/state')).json();recs=s.recordings;player=s.player;rec=s.recorder;audioOk=s.audio_ok;updBan(s.player);
  if(document.activeElement!==$('fo'))$('fo').value=s.cfg.failover_s||2;
- const ls=s.rx.map(x=>x.iface+'/'+x.uni+'/'+x.senders.map(z=>z.src).join(',')).join('|')+UF();
+ const ls=s.rx.map(x=>x.iface+'/'+x.uni+'/'+x.senders.map(z=>z.src+z.name).join(',')+x.name).join('|')+UF();
  if(ls!==liveSig){liveSig=ls;$('live').innerHTML=s.rx.map((x,i)=>`<div class=row><label class=ck style="margin:0"><input type=checkbox data-k="${x.iface}|${x.uni}" ${chk[x.iface+'|'+x.uni]===false?'':'checked'} onchange="chk[this.dataset.k]=this.checked"> <b>${x.iface} u${fmtU(x.uni)}</b></label>${x.senders.length>1?`<select data-s="${x.iface}|${x.uni}" title="Several devices send to this universe: pick one" onchange="chkS[this.dataset.s]=this.value">${x.senders.map(z=>`<option ${(chkS[x.iface+'|'+x.uni]||x.senders[0].src)==z.src?'selected':''}>${z.src}</option>`).join('')}</select>`:''}<i class=d id=ld${i}></i><span class=u id=lt${i}></span></div>`).join('')||'<span class=u>no incoming Art-Net right now</span>'}
  s.rx.forEach((x,i)=>{const d=$('ld'+i);if(!d)return;d.className='d '+(x.age<2?'on':'err');$('lt'+i).textContent=x.src+' \u00b7 '+x.fps+'/s'+(x.age>=2?' \u00b7 no signal':'')});
  if(rec.active&&rec.armed){if(recUi!=='armed'){recUi='armed';$('recui').innerHTML='<i class="d on"></i> <b>Armed</b> <span class=u>\u00b7 waiting for the first change in the selected universes\u2026</span> <button class=pri style="margin-left:12px" onclick="rcall({action:\'cancel\'})">Cancel</button>'}}
@@ -1903,7 +1911,7 @@ async function take(){
  const r=await pcall({action:'create',name:$('nm').value.trim(),keys});if(r.ok)$('nm').value=''}
 async function poll(){try{
  const s=await(await fetch('/api/state')).json();presets=s.presets;player=s.player;updBan(s.player);if(document.activeElement!==$('fo'))$('fo').value=s.cfg.failover_s||2;
- const ls=s.rx.map(x=>x.iface+'/'+x.uni+'/'+x.senders.map(z=>z.src).join(',')).join('|')+UF();
+ const ls=s.rx.map(x=>x.iface+'/'+x.uni+'/'+x.senders.map(z=>z.src+z.name).join(',')+x.name).join('|')+UF();
  if(ls!==liveSig){liveSig=ls;$('live').innerHTML=s.rx.map((x,i)=>`<div class=row><label class=ck style="margin:0"><input type=checkbox data-k="${x.iface}|${x.uni}" ${chk[x.iface+'|'+x.uni]===false?'':'checked'} onchange="chk[this.dataset.k]=this.checked"> <b>${x.iface} u${fmtU(x.uni)}</b></label>${x.senders.length>1?`<select data-s="${x.iface}|${x.uni}" title="Several devices send to this universe: pick one" onchange="chkS[this.dataset.s]=this.value">${x.senders.map(z=>`<option ${(chkS[x.iface+'|'+x.uni]||x.senders[0].src)==z.src?'selected':''}>${z.src}</option>`).join('')}</select>`:''}<i class=d id=ld${i}></i><span class=u id=lt${i}></span></div>`).join('')||'<span class=u>no incoming Art-Net right now</span>'}
  s.rx.forEach((x,i)=>{const d=$('ld'+i);if(!d)return;d.className='d '+(x.age<2?'on':'err');$('lt'+i).textContent=x.src+' \u00b7 '+x.fps+'/s'+(x.age>=2?' \u00b7 no signal':'')});
  const ps=JSON.stringify(s.presets)+'|'+JSON.stringify(s.player?[s.player.id,s.player.covers,s.player.override]:0)+UF();
@@ -2176,6 +2184,7 @@ fieldset{border:1px solid var(--line);border-radius:6px;margin:10px 0;padding:8p
 legend{padding:0 6px;color:var(--dim)}
 .row{display:flex;align-items:center;gap:10px;padding:5px 0;border-top:1px solid var(--line);font-size:13px;flex-wrap:wrap}
 .row:first-of-type{border-top:0}.row b{font-weight:600;min-width:120px}.row .g{flex:1;color:var(--dim);font-variant-numeric:tabular-nums}
+#rx .row .mid{flex:1;min-width:0}#rx .row .mid .g{display:inline-block;margin-left:10px;overflow-wrap:anywhere}
 .top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.top h1{margin:4px 0 2px}
 .nav{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap}
 a.nb{font-weight:600;font-size:13px;padding:6px 12px;border:1px solid var(--line);border-radius:5px;color:var(--fg);text-decoration:none;background:var(--panel)}
@@ -2206,6 +2215,7 @@ const fmtUs=a=>a.map(fmtU).join(', ');
 const parseU=t=>{t=String(t).trim();const m=t.match(/^(\d+)\s*[:.\/-]\s*(\d+)\s*[:.\/-]\s*(\d+)$/);
  if(m){const a=+m[1],b=+m[2],c=+m[3];return(a>127||b>15||c>15)?NaN:(a<<8)|(b<<4)|c}
  if(!/^\d+$/.test(t))return NaN;const v=+t-(UF()=='flat1'?1:0);return(v<0||v>32767)?NaN:v};
+const who=(ip,n)=>n?n+' ('+ip+')':ip;
 let routeOpen=[],routes=[],devs=[],ifaces=['0.0.0.0','127.0.0.1'],devSig='',rxSig='',presetSig='',presets=[],player=null;
 const esc=t=>String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const setH=(id,h)=>{const e=$(id);if(e.dataset.h!==h){e.dataset.h=h;e.innerHTML=h}};
@@ -2242,9 +2252,9 @@ function add(){routes.push({name:'',enabled:true,src_ip:routes.length?routes[rou
 function addFrom(i){const d=devs[i];routes.push({name:d.name,enabled:true,src_ip:routes.length?routes[routes.length-1].src_ip:'0.0.0.0',src_universe:0,dst_ip:d.ip,dst_name:d.name,dst_universe:d.addr,cap:true,playback:true,fps:0});routeOpen[routes.length-1]=true;render();window.scrollTo(0,document.body.scrollHeight*0)}
 const sp=id=>$(id).value.split(',');
 let lastUF=UF(),rxAll=[];
-const devOpts=r=>{const seen=[...new Set(rxAll.filter(x=>x.iface==r.src_ip&&x.uni==r.src_universe).flatMap(x=>x.senders.map(z=>z.src)))].sort();
+const devOpts=r=>{const nm={};rxAll.forEach(x=>x.senders.forEach(z=>{if(z.name)nm[z.src]=z.name}));const seen=[...new Set(rxAll.filter(x=>x.iface==r.src_ip&&x.uni==r.src_universe).flatMap(x=>x.senders.map(z=>z.src)))].sort();
  const cur=r.src_device||'',list=cur&&!seen.includes(cur)?[...seen,cur]:seen;
- return '<option value="">any device</option>'+list.map(v=>'<option value="'+v+'" '+(v==cur?'selected':'')+'>'+v+(seen.includes(v)?'':' (not seen)')+'</option>').join('')};
+ return '<option value="">any device</option>'+list.map(v=>'<option value="'+v+'" '+(v==cur?'selected':'')+'>'+esc(who(v,nm[v]))+(seen.includes(v)?'':' (not seen)')+'</option>').join('')};
 function setU(i,k,el){const v=parseU(el.value);if(isNaN(v)){alert('Invalid universe. Use '+(UF()=='nsu'?'Net:Sub:Uni, e.g. 0:0:1':'a number')+' (Net:Sub:Uni is accepted too).');el.value=fmtU(routes[i][k]);return}routes[i][k]=v;el.value=fmtU(v)}
 function setFollow(i,mode){
  const r=routes[i];if(!mode){r.follow='';r.follow_key='';return}
@@ -2313,9 +2323,15 @@ const sig=devs.map(d=>d.ip+'/'+d.bind+'/'+d.name+'/'+d.mode+'/'+d.addr+(d.dup?'/
   const dn=$('dn'+i);if(dn){const pp=[];if(ND()){if(d.long&&d.long!==d.name)pp.push(d.long);if(d.report)pp.push(d.report);if(d.dhcp!==null&&d.dhcp!==undefined)pp.push(d.dhcp?'DHCP':'static IP')}dn.textContent=pp.join(' \u00b7 ');dn.style.display=pp.length?'':'none'}});
  setH('dvl',[...new Map(devs.map(d=>[d.ip,d.name])).entries()].map(([ip,n])=>`<option value="${ip}" label="${n}">`).join(''));
  if(JSON.stringify(s.ifaces)!==JSON.stringify(ifaces)&&!(document.activeElement&&document.activeElement.tagName=='SELECT')){ifaces=s.ifaces;routes.forEach((r,i)=>{const el=$('si'+i);if(el)el.innerHTML=ifOpts(r.src_ip)})}
- const rsig=s.rx.map(x=>x.iface+'/'+x.uni+'/'+x.senders.map(z=>z.src).join(',')).join('|')+UF();
- if(rsig!==rxSig){rxSig=rsig;$('rx').innerHTML=s.rx.map((x,i)=>`<div class=row><i class=d id=rd${i}></i><b>${x.iface} u${fmtU(x.uni)}</b><span id=rs${i}></span><span class=g id=rc${i}></span><span id=rt${i}></span><span class=bs>${(x.senders.length>1?x.senders:[{src:''}]).map(z=>`<a class=s href="/viewer?iface=${encodeURIComponent(x.iface)}&uni=${x.uni}${z.src?'&src='+encodeURIComponent(z.src):''}" target=_blank rel=noopener>${z.src?'View '+z.src:'View channels'}</a>`).join('')}</span></div>`).join('')||'<span class=u>no data</span>'}
- s.rx.forEach((x,i)=>{const d=$('rd'+i);if(!d)return;d.className='d '+(x.age<2?'on':'err');const many=x.senders.length>1,rs=$('rs'+i);rs.textContent=many?'\u26a0 '+x.senders.map(z=>z.src+' '+z.fps+'/s').join(' \u00b7 '):x.src;rs.className=many?'w2':'';$('rc'+i).textContent=x.ch.join(' ');const t=$('rt'+i);t.className=x.age<2?'':'bad';t.textContent=x.fps+'/s \u00b7 '+x.count+' \u00b7 '+x.age+'s'});
+ const rows=[];s.rx.forEach(x=>{if(x.senders.length>1){rows.push({hdr:1,iface:x.iface,uni:x.uni,n:x.senders.length,age:x.age});
+  x.senders.forEach(z=>rows.push({sub:1,iface:x.iface,uni:x.uni,src:z.src,name:z.name,ch:z.ch,fps:z.fps,count:z.count,age:z.age,view:z.src}))}
+  else rows.push(Object.assign({view:''},x))});
+ const rsig=rows.map(x=>(x.hdr?'H':'')+x.iface+'/'+x.uni+'/'+(x.src||'')+(x.name||'')+'/'+(x.n||x.view)).join('|')+UF();
+ if(rsig!==rxSig){rxSig=rsig;$('rx').innerHTML=rows.map((x,i)=>x.hdr?`<div class=row><i class=d id=rd${i}></i><b>${x.iface} u${fmtU(x.uni)}</b><span class=w2 id=rs${i}></span></div>`
+  :`<div class=row${x.sub?' style="border-top:0"':''}><i class=d id=rd${i}></i><b${x.sub?' style="visibility:hidden"':''}>${x.iface} u${fmtU(x.uni)}</b><span class=mid><span id=rs${i}></span><span class=g id=rc${i}></span></span><span id=rt${i}></span><span class=bs><a class=s href="/viewer?iface=${encodeURIComponent(x.iface)}&uni=${x.uni}${x.view?'&src='+encodeURIComponent(x.view):''}" target=_blank rel=noopener>View channels</a></span></div>`).join('')||'<span class=u>no data</span>'}
+ rows.forEach((x,i)=>{const d=$('rd'+i);if(d)d.className='d '+(x.age<2?'on':'err');
+  if(x.hdr){const h=$('rs'+i);h.textContent='⚠ '+x.n+' sources on one universe';return}
+  $('rs'+i).textContent=who(x.src,x.name);$('rc'+i).textContent=x.ch.join(' ');const t=$('rt'+i);t.className=x.age<2?'':'bad';t.textContent=x.fps+'/s · '+x.count+' · '+x.age+'s'});
  presets=s.presets;player=s.player;updBan(s.player);
 }catch(e){$('hdr').textContent='no connection'}setTimeout(poll,500)}
 (async()=>{const s=await(await fetch('/api/state')).json();$('nd').checked=ND();ifaces=s.ifaces;routes=s.cfg.routes;
