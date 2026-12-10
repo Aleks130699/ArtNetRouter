@@ -796,6 +796,8 @@ def load_recordings():
             recordings = json.load(f)
     except (OSError, ValueError):
         recordings = []
+    for r in recordings:
+        rec_layers(r)
 
 
 def save_recordings():
@@ -810,14 +812,18 @@ def audio_label(fn):
 def rec_summaries():
     out = []
     for r in recordings:
-        try:
-            size = os.path.getsize(os.path.join(REC_DIR, r["file"]))
-        except OSError:
-            size = 0
+        size = 0
+        for l in rec_layers(r):
+            try:
+                size += os.path.getsize(os.path.join(REC_DIR, l["file"]))
+            except OSError:
+                pass
         out.append({"id": r["id"], "name": r["name"], "created": r.get("created", ""), "dur": r["duration_ms"],
                     "unis": r.get("unis", []), "events": r.get("events", 0), "bytes": size,
                     "audio_name": audio_label(r.get("audio", "")), "delay_ms": r.get("delay_ms", 0),
-                    "loop": bool(r.get("loop", False)), "fade_s": r.get("fade_s", 1.0)})
+                    "loop": bool(r.get("loop", False)), "fade_s": r.get("fade_s", 1.0),
+                    "layers": [{"id": l["id"], "name": l["name"], "lo": l["lo"] + 1, "hi": l["hi"], "unis": l["unis"],
+                                "events": l["events"], "enabled": l.get("enabled", True)} for l in rec_layers(r)]})
     return out
 
 
@@ -912,12 +918,84 @@ class Recorder:
         self.f, self.keys, self.last, self.base = None, set(), {}, {}
         self.t0, self.events, self.name, self.audio, self.rid = 0.0, 0, "", "", ""
         self.audio_path, self.audio_lat = "", 0
+        self.lo, self.hi = 0, 512                   # recorded channels: lo..hi-1 (0-based); the rest of the frame is not kept
+        self.ov, self.ov_last = None, 0             # overdub: the recording the new layer is added to
+        self.ov_t0, self.ov_fps, self.ov_events = 0.0, 30, None
 
-    def start(self, name, keys, audio_file, play_audio, wait=False):
+    def mask(self, fr):
+        if self.lo <= 0 and self.hi >= 512:
+            return fr
+        return bytes(self.lo) + fr[self.lo:self.hi]
+
+    def _ov_ms(self):
+        """Position in the show (an overdub is stamped with the playing show's own clock)."""
+        if not self.ov or not self.ov_t0:
+            return None
+        now = time.perf_counter()
+        if player["id"] == self.ov["id"]:
+            return max(0, int(player["pos"] + (now - player.get("pos_t", now)) * 1000))
+        return max(0, int((now - self.ov_t0) * 1000))       # the show is not up yet (or has just ended)
+
+    def ov_launch(self):
+        """Start the show the layer is recorded to (at once, or when the first change in the layer's channels arrives)."""
+        with self.lock:
+            ov, fps, events = self.ov, self.ov_fps, self.ov_events
+            if not self.active or not ov:
+                return ""
+        err = show_start(ov, fps, True, False, 0, 0, events)
+        if err:
+            print("Overdub:", err)
+            self.discard()
+            return err
+        threading.Thread(target=self._watch, args=(player["thread"], self.rid), daemon=True).start()
+        return ""
+
+    def overlay(self, frames):
+        """While a layer is recorded, the live device is shown on top of the playing show."""
+        now, out = time.time(), dict(frames)
+        with lock:
+            live = [(k, rx_src.get(k) if k[2] else rx_stats.get((k[0], k[1]))) for k in self.keys]
+        for k, st in live:
+            if not st or not st.frame or now - st.last > 1.0:
+                continue
+            b, l = out.get(k[1], b""), st.frame
+            n = max(len(b), len(l))
+            b, l = b.ljust(n, b"\0"), l.ljust(n, b"\0")
+            out[k[1]] = b[:self.lo] + l[self.lo:self.hi] + b[self.hi:]
+        return out
+
+    def discard(self):
+        with self.lock:
+            if not self.active:
+                return
+            self.active = self.armed = False
+            self.ov = None
+            self.f.close()
+        try:
+            os.remove(os.path.join(REC_DIR, f"rec_{self.rid}.gz"))
+        except OSError:
+            pass
+
+    def _watch(self, thread, rid):
+        thread.join()                              # the show reached its end: the layer is finished with it
+        time.sleep(0.2)
+        if self.active and self.rid == rid and self.ov:
+            finish_recording()
+
+    def start(self, name, keys, audio_file, play_audio, wait=False, lo=1, hi=512, overdub=None, fps=30):
         if self.active:
             return "already recording"
-        if player["id"]:
+        events = None
+        if overdub:
+            audio_file, play_audio = "", False
+            try:
+                events = rec_events(overdub)       # read now, so the show starts without a delay
+            except Exception as e:
+                return f"cannot read the recording: {e}"
+        elif player["id"]:
             return "stop the playback first"
+        self.lo = max(1, min(512, int(lo))) - 1
+        self.hi = max(self.lo + 1, min(512, int(hi)))
         keys = {(k[0], int(k[1]), (k[2] if len(k) > 2 else "")) for k in keys}
         if not keys:
             return "no universes to record"
@@ -940,13 +1018,15 @@ class Recorder:
                 for k in keys:
                     st = rx_src.get(k) if k[2] else rx_stats.get((k[0], k[1]))
                     if st and st.frame and now - st.last < 3:
-                        base[k[1]] = st.frame
+                        base[k[1]] = self.mask(st.frame)
         with self.lock:
             self.f, self.keys, self.last, self.events, self.base = f, keys, {}, 0, base
             self.name = name or time.strftime("Show %H:%M")
             self.audio, self.rid = os.path.basename(audio_file) if audio_file else "", rid
             self.audio_path = apath if (wait and play_audio and apath) else ""
             self.audio_lat = 0
+            self.ov, self.ov_last, self.ov_events, self.ov_fps = overdub, 0, events, fps
+            self.ov_t0 = 0.0 if wait else time.perf_counter()
             self.t0 = time.perf_counter()
             self.armed, self.active = wait, True
         return ""
@@ -964,11 +1044,15 @@ class Recorder:
         with self.lock:
             if not self.active or ((iface, uni, "") not in self.keys and (iface, uni, src) not in self.keys):
                 return
+            frame = self.mask(frame)
             if self.armed:
                 if self.base.get(uni) == frame:
                     return                         # same as before arming: not started yet
                 self.armed = False                 # first change: the show starts now
                 self.t0 = time.perf_counter()
+                if self.ov:
+                    self.ov_t0 = self.t0
+                    threading.Thread(target=self.ov_launch, daemon=True).start()
                 for u, fr in self.base.items():    # other universes keep the levels they had
                     if u != uni:
                         self._write(0, u, fr)
@@ -976,7 +1060,13 @@ class Recorder:
                     threading.Thread(target=self._audio_thread, daemon=True).start()
             elif self.last.get(uni) == frame:
                 return
-            t = int((time.perf_counter() - self.t0) * 1000)
+            if self.ov:
+                t = self._ov_ms()
+                if t is None:
+                    return
+                t = self.ov_last = max(t, self.ov_last)
+            else:
+                t = int((time.perf_counter() - self.t0) * 1000)
             if t > 3600 * 1000:        # one hour is plenty
                 return
             self._write(t, uni, frame)
@@ -987,6 +1077,7 @@ class Recorder:
             if not self.active or not self.armed:
                 return False
             self.active = self.armed = False
+            self.ov = None
             self.f.close()
         try:
             os.remove(os.path.join(REC_DIR, f"rec_{self.rid}.gz"))
@@ -1001,28 +1092,117 @@ class Recorder:
             if not self.active:
                 return None
             self.active = False
-            dur = int((time.perf_counter() - self.t0) * 1000)
+            dur = max(self.ov_last, self._ov_ms() or 0) if self.ov else int((time.perf_counter() - self.t0) * 1000)
             self.f.close()
             meta = {"id": self.rid, "name": self.name, "created": time.strftime("%Y-%m-%d %H:%M"),
                     "duration_ms": dur, "unis": sorted(self.last), "events": self.events,
                     "file": f"rec_{self.rid}.gz", "audio": self.audio, "delay_ms": self.audio_lat}
+            meta.update(lo=self.lo, hi=self.hi)
+            if self.ov:
+                meta["overdub"] = self.ov["id"]
+                self.ov = None
         audio.stop()
         return meta
 
     def status(self):
         with self.lock:
             run = self.active and not self.armed
+            el = (self._ov_ms() or 0) if self.ov else int((time.perf_counter() - self.t0) * 1000)
             return {"active": self.active, "armed": self.armed, "events": self.events, "unis": sorted(self.last),
-                    "name": self.name, "elapsed": int((time.perf_counter() - self.t0) * 1000) if run else 0}
+                    "name": self.name, "elapsed": el if run else 0,
+                    "overdub": self.ov["name"] if self.ov else "", "lo": self.lo + 1, "hi": self.hi}
 
 
 recorder = Recorder()
 
 
+def write_events(path, ev):
+    with gzip.open(path, "wb", compresslevel=3) as f:
+        for t, u, fr in ev:
+            f.write(EV.pack(t, u, len(fr)) + fr)
+
+
+def merge_layer(base_ev, lay_ev, lo, hi):
+    """Lay a new recording over an existing one: only channels lo..hi-1 come from the layer, the rest stays as it was."""
+    out, cb, cl, last = [], {}, {}, {}
+    i = j = 0
+    while i < len(base_ev) or j < len(lay_ev):
+        if j >= len(lay_ev) or (i < len(base_ev) and base_ev[i][0] <= lay_ev[j][0]):
+            t, u, fr = base_ev[i]
+            i += 1
+            cb[u] = fr
+        else:
+            t, u, fr = lay_ev[j]
+            j += 1
+            cl[u] = fr
+        b, l = cb.get(u, b""), cl.get(u)
+        if l is None:
+            m = b                                   # the layer has not spoken on this universe yet
+        else:
+            n = max(len(b), len(l))
+            b, l = b.ljust(n, b"\0"), l.ljust(n, b"\0")
+            m = b[:lo] + l[lo:hi] + b[hi:]
+        if last.get(u) != m:
+            last[u] = m
+            out.append((t, u, m))
+    return out
+
+
+def rec_layers(r):
+    """A recording is a stack of layers; each layer owns a range of channels. Older recordings become one full layer."""
+    if not isinstance(r.get("layers"), list):
+        r.pop("prev", None)
+        r["layers"] = [{"id": r["id"], "name": "Layer 1", "file": r["file"], "lo": 0, "hi": 512, "unis": r.get("unis", []),
+                        "events": r.get("events", 0), "duration_ms": r.get("duration_ms", 0), "enabled": True}]
+    return r["layers"]
+
+
+def rec_refresh(r):
+    ls = rec_layers(r)
+    r["unis"] = sorted({u for l in ls for u in l["unis"]})
+    r["events"] = sum(l["events"] for l in ls)
+    r["duration_ms"] = max([l["duration_ms"] for l in ls] or [0])
+    r["file"] = ls[0]["file"]
+
+
+def rec_events(r):
+    """The events a show plays: every layer that is switched on, laid over the ones before it."""
+    merged = []
+    for l in rec_layers(r):
+        if l.get("enabled", True):
+            merged = merge_layer(merged, load_events(os.path.join(REC_DIR, l["file"])), l["lo"], l["hi"])
+    return merged
+
+
+def apply_layer(meta):
+    """A finished overdub becomes another layer of its recording."""
+    tmp = os.path.join(REC_DIR, meta["file"])
+    r = next((x for x in recordings if x["id"] == meta["overdub"]), None)
+    if not r or not meta["events"]:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return "the recording was deleted" if not r else "nothing was recorded"
+    rec_layers(r).append({"id": meta["id"], "name": meta["name"], "file": meta["file"], "lo": meta["lo"], "hi": meta["hi"],
+                          "unis": meta["unis"], "events": meta["events"], "duration_ms": meta["duration_ms"], "enabled": True})
+    rec_refresh(r)
+    save_recordings()
+    return ""
+
+
 def finish_recording():
     meta = recorder.stop()
     audio.stop()                      # always silence the music, whatever the recorder state was
+    if meta and meta.get("overdub"):
+        player_stop()
+        err = apply_layer(meta)
+        if err:
+            print("Overdub:", err)
+        return None
     if meta:
+        meta["layers"] = [{"id": meta["id"], "name": "Layer 1", "file": meta["file"], "lo": meta.pop("lo"), "hi": meta.pop("hi"),
+                           "unis": meta["unis"], "events": meta["events"], "duration_ms": meta["duration_ms"], "enabled": True}]
         recordings.append(meta)
         save_recordings()
     return meta
@@ -1146,7 +1326,7 @@ class ShowPlayer(threading.Thread):
             while idx < len(ev) and ev[idx][0] <= t:
                 cur[ev[idx][1]] = ev[idx][2]
                 idx += 1
-            player["pos"] = max(0, int(t))
+            player["pos"], player["pos_t"] = max(0, int(t)), time.perf_counter()
             seq = seq % 255 + 1
             frames = cur
             if blend_from and t < self.fade_ms:            # smooth restart: fade from the previous pass's end state
@@ -1163,15 +1343,18 @@ class ShowPlayer(threading.Thread):
                               for u in set(frames) | set(self.start_from)}
                 else:
                     self.start_from = {}
+            if recorder.ov and recorder.active:
+                frames = recorder.overlay(frames)
             emit(self, frames, seq)
             if t >= self.dur and idx >= len(ev) and not self.start_from:    # a short show still finishes its fade-in
                 return dict(cur)
         return None
 
 
-def show_start(rec, fps, override, loop, fade_ms=0, trans_ms=0):
+def show_start(rec, fps, override, loop, fade_ms=0, trans_ms=0, events=None):
     try:
-        events = load_events(os.path.join(REC_DIR, rec["file"]))
+        if events is None:
+            events = rec_events(rec)
     except Exception as e:
         return f"cannot read the recording: {e}"
     player_stop()
@@ -1183,7 +1366,7 @@ def show_start(rec, fps, override, loop, fade_ms=0, trans_ms=0):
     start_from = fade_sources(unis, bool(override)) if trans_ms > 0 else {}
     t = ShowPlayer(rec, events, fps, bool(override), bool(loop), apath, int(fade_ms), start_from, int(trans_ms))
     player.update(thread=t, id=rec["id"], name=rec["name"], fps=fps, unis=unis, override=bool(override),
-                  kind="recording", pos=0, dur=rec["duration_ms"], loop=bool(loop), error="")
+                  kind="recording", pos=0, pos_t=time.perf_counter(), dur=rec["duration_ms"], loop=bool(loop), error="")
     if override:
         override_unis.update(unis)
     t.start()
@@ -1202,19 +1385,57 @@ def rec_export(rec, with_music):
     """Bundle a recording (and optionally its music) into one zip; returns (file object, size)."""
     apath = os.path.join(UPLOAD_DIR, rec.get("audio", "")) if rec.get("audio") else ""
     has_music = bool(with_music and apath and os.path.exists(apath))
+    import io
+    layers = rec_layers(rec)
+    flat = io.BytesIO()                                   # events.gz = the finished show, for readers that know no layers
+    with gzip.GzipFile(fileobj=flat, mode="wb", compresslevel=3) as g:
+        for t, u, fr in rec_events(rec):
+            g.write(EV.pack(t, u, len(fr)) + fr)
     tmp = tempfile.TemporaryFile()
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:
         z.writestr("manifest.json", json.dumps({
-            "format": "artnet-router-recording", "version": 1, "name": rec["name"], "created": rec.get("created", ""),
+            "format": "artnet-router-recording", "version": 2, "name": rec["name"], "created": rec.get("created", ""),
             "duration_ms": rec["duration_ms"], "delay_ms": rec.get("delay_ms", 0),
             "loop": bool(rec.get("loop", False)), "fade_s": rec.get("fade_s", 1.0),
-            "audio_name": audio_label(rec["audio"]) if has_music else ""}))
-        z.write(os.path.join(REC_DIR, rec["file"]), "events.gz")
+            "audio_name": audio_label(rec["audio"]) if has_music else "",
+            "layers": [{"name": l["name"], "lo": l["lo"], "hi": l["hi"], "enabled": l.get("enabled", True),
+                        "duration_ms": l["duration_ms"], "file": f"layers/{i}.gz"} for i, l in enumerate(layers)]}))
+        z.writestr("events.gz", flat.getvalue())
+        for i, l in enumerate(layers):
+            z.write(os.path.join(REC_DIR, l["file"]), f"layers/{i}.gz")
         if has_music:
             z.write(apath, "music/" + audio_label(rec["audio"]))
     size = tmp.tell()
     tmp.seek(0)
     return tmp, size
+
+
+def scan_events(path):
+    """Check an event stream; returns (universes, number of events, last time). Never trusts the file."""
+    unis, events, last_t, total, buf = set(), 0, 0, 0, b""
+    with gzip.open(path, "rb") as g:
+        while True:
+            chunk = g.read(1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 800 * 1024 * 1024:
+                raise ValueError("recording too large")
+            buf, pos = buf + chunk, 0
+            while pos + EV.size <= len(buf):
+                t, u, n = EV.unpack_from(buf, pos)
+                if n > 512 or u > 32767:
+                    raise ValueError("corrupt recording data")
+                if pos + EV.size + n > len(buf):
+                    break
+                unis.add(u)
+                events += 1
+                last_t = max(last_t, t)
+                pos += EV.size + n
+            buf = buf[pos:]
+    if buf:
+        raise ValueError("corrupt recording data (truncated)")
+    return unis, events, last_t
 
 
 def rec_import(zpath):
@@ -1227,7 +1448,7 @@ def rec_import(zpath):
         return "not a valid export file", None
     rid = new_id()
     fpath = os.path.join(REC_DIR, f"rec_{rid}.gz")
-    apath = ""
+    apath, extra = "", []
     try:
         with z:
             names = set(z.namelist())
@@ -1241,29 +1462,27 @@ def rec_import(zpath):
             os.makedirs(REC_DIR, exist_ok=True)
             with z.open("events.gz") as src, open(fpath, "wb") as dst:
                 shutil.copyfileobj(src, dst)
-            unis, events, last_t, total, buf = set(), 0, 0, 0, b""
-            with gzip.open(fpath, "rb") as g:            # validate the event stream, never trust the file
-                while True:
-                    chunk = g.read(1 << 20)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > 800 * 1024 * 1024:
-                        raise ValueError("recording too large")
-                    buf, pos = buf + chunk, 0
-                    while pos + EV.size <= len(buf):
-                        t, u, n = EV.unpack_from(buf, pos)
-                        if n > 512 or u > 32767:
-                            raise ValueError("corrupt recording data")
-                        if pos + EV.size + n > len(buf):
-                            break
-                        unis.add(u)
-                        events += 1
-                        last_t = max(last_t, t)
-                        pos += EV.size + n
-                    buf = buf[pos:]
-            if buf:
-                raise ValueError("corrupt recording data (truncated)")
+            unis, events, last_t = scan_events(fpath)       # validate the event stream, never trust the file
+            layers = []
+            for i, lm in enumerate((man.get("layers") or [])[:32]):
+                nm = f"layers/{i}.gz"
+                if not isinstance(lm, dict) or nm not in names or z.getinfo(nm).file_size > 400 * 1024 * 1024:
+                    continue
+                lid = new_id()
+                lp = os.path.join(REC_DIR, f"rec_{lid}.gz")
+                extra.append(lp)
+                with z.open(nm) as src, open(lp, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                lu, le, lt = scan_events(lp)
+                try:
+                    lo = max(0, min(511, int(lm.get("lo", 0))))
+                    hi = max(lo + 1, min(512, int(lm.get("hi", 512))))
+                    ld = max(lt, int(lm.get("duration_ms", lt)))
+                except (TypeError, ValueError):
+                    lo, hi, ld = 0, 512, lt
+                layers.append({"id": lid, "name": str(lm.get("name", f"Layer {i + 1}")).strip()[:60] or f"Layer {i + 1}",
+                               "file": f"rec_{lid}.gz", "lo": lo, "hi": hi, "unis": sorted(lu), "events": le,
+                               "duration_ms": ld, "enabled": bool(lm.get("enabled", True))})
             audio_fn = ""
             music = [n for n in names if n.startswith("music/") and not n.endswith("/")]
             if music and os.path.splitext(music[0])[1].lower() in AUDIO_EXT:
@@ -1289,11 +1508,21 @@ def rec_import(zpath):
                 "created": str(man.get("created", ""))[:20] or time.strftime("%Y-%m-%d %H:%M"),
                 "duration_ms": dur, "unis": sorted(unis), "events": events, "file": f"rec_{rid}.gz",
                 "audio": audio_fn, "delay_ms": delay}
+        if layers:                                           # keep the layers; the flattened copy is not needed
+            os.remove(fpath)
+            if not any(l["enabled"] for l in layers):
+                layers[0]["enabled"] = True
+            meta["layers"] = layers
+        else:
+            meta["layers"] = [{"id": rid, "name": "Layer 1", "file": f"rec_{rid}.gz", "lo": 0, "hi": 512, "unis": sorted(unis),
+                               "events": events, "duration_ms": dur, "enabled": True}]
+        rec_refresh(meta)
+        meta["duration_ms"] = max(meta["duration_ms"], dur)
         recordings.append(meta)
         save_recordings()
         return "", meta
     except Exception as e:
-        for f in (fpath, apath):
+        for f in [fpath, apath] + extra:
             if f and os.path.exists(f):
                 os.remove(f)
         return f"import failed: {e}", None
@@ -1309,8 +1538,23 @@ def rec_action(req):
             now = time.time()
             with lock:
                 keys = [[k[0], k[1]] for k, st in rx_stats.items() if now - st.last < 3]
-        err = recorder.start(str(req.get("name", "")).strip()[:60], keys, str(req.get("audio", "")),
-                             bool(req.get("play_audio", False)), bool(req.get("wait", False)))
+        base = None
+        if req.get("overdub"):
+            base = next((x for x in recordings if x["id"] == req.get("overdub")), None)
+        lo, hi = int(num(req.get("ch_from", 1), 1, 1, 512)), int(num(req.get("ch_to", 512), 512, 1, 512))
+        lname = str(req.get("name", "")).strip()[:60]
+        if req.get("overdub") and not base:
+            err = "recording not found"
+        elif hi < lo:
+            err = "channel range: the first channel must not be above the last"
+        else:
+            if base and not recorder.active and player["id"]:
+                player_stop()
+            err = recorder.start(lname or (f"Layer {len(rec_layers(base)) + 1}" if base else ""), keys,
+                                 str(req.get("audio", "")), bool(req.get("play_audio", False)),
+                                 bool(req.get("wait", False)), lo, hi, base, int(num(req.get("fps", 30), 30, 1, 60)))
+        if base and not err and not recorder.armed:
+            err = recorder.ov_launch()
     elif act == "cancel":
         recorder.cancel()
     elif act == "stop":
@@ -1331,15 +1575,43 @@ def rec_action(req):
         player_stop()
     elif r is None:
         err = "recording not found"
+    elif act in ("layer_toggle", "layer_delete", "layer_rename"):
+        ls = rec_layers(r)
+        l = next((x for x in ls if x["id"] == req.get("layer")), None)
+        if not l:
+            err = "layer not found"
+        elif recorder.active and recorder.ov and recorder.ov["id"] == rid:
+            err = "stop recording first"
+        elif act == "layer_rename":
+            l["name"] = str(req.get("name", "")).strip()[:60] or l["name"]
+        elif act == "layer_toggle":
+            on = bool(req.get("enabled"))
+            if not on and sum(1 for x in ls if x.get("enabled", True) and x is not l) == 0:
+                err = "at least one layer must stay on"
+            else:
+                l["enabled"] = on
+        elif len(ls) < 2:
+            err = "this is the only layer: delete the whole recording instead"
+        else:
+            ls.remove(l)
+            try:
+                os.remove(os.path.join(REC_DIR, l["file"]))
+            except OSError:
+                pass
+            if not any(x.get("enabled", True) for x in ls):
+                ls[0]["enabled"] = True
+        if not err:
+            rec_refresh(r)
     elif act == "rename":
         r["name"] = str(req.get("name", "")).strip()[:60] or r["name"]
     elif act == "delete":
         if player["id"] == rid:
             player_stop()
-        try:
-            os.remove(os.path.join(REC_DIR, r["file"]))
-        except OSError:
-            pass
+        for fn in [l["file"] for l in rec_layers(r)] + [r["file"]]:
+            try:
+                os.remove(os.path.join(REC_DIR, fn))
+            except OSError:
+                pass
         recordings.remove(r)
         drop_audio(r.get("audio", ""))
     elif act == "set_audio":
@@ -1741,6 +2013,7 @@ button.rec{background:var(--bad);color:#fff;border:0;padding:8px 18px;font-size:
 .pr{padding:10px 0;border-top:1px solid var(--line)}.pr:first-of-type{border-top:0}
 .pr .t{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.pr .t b{font-size:15px}
 .pr .m{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px;font-size:13px}
+.ly{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;padding:3px 0 3px 12px;border-left:2px solid var(--line);margin-top:4px}.ly b{font-weight:600}
 .row{display:flex;align-items:center;gap:10px;padding:4px 0;font-size:13px}
 .bar{height:6px;background:var(--line);border-radius:3px;margin-top:6px;overflow:hidden}.bar i{display:block;height:100%;width:0;background:var(--sig)}
 </style></head><body>
@@ -1757,6 +2030,8 @@ button.rec{background:var(--bad);color:#fff;border:0;padding:8px 18px;font-size:
 <label class=ck><input type=checkbox id=pa checked> Play the music from here while recording (Windows)</label>
 <div class=u>If the music is played by another program instead, untick this: the file is then only attached for playback, and you can fix the timing with “Music delay”.</div>
 <label>Name<input id=nm style="width:260px" placeholder="Show"></label><br>
+<label>Channels <input id=chlo type=number min=1 max=512 value=1 style="width:70px"> to <input id=chhi type=number min=1 max=512 value=512 style="width:70px"></label>
+<div class=u>Only these channels are recorded, in every ticked universe (1 to 512 = the whole universe). With &ldquo;Add layer&rdquo; on a recording below, the show plays with its music while you record another device on other channels; each layer is kept separately, so it can be switched off or deleted later. With &ldquo;Wait for the first change&rdquo; ticked, the show and the layer start together when a channel in the range first changes. Name = the name of the layer.</div>
 <div id=recui style="margin-top:10px"><button class=rec onclick="startRec()">&#9679; Record</button></div></div>
 
 <div class=p><h2>Playback settings</h2>
@@ -1794,13 +2069,16 @@ function updBan(p){const b=$('ban');b.style.display=p?'':'none';if(!p)return;
 const plStop=()=>rcall({action:'stop_play'});
 const find=id=>recs.find(x=>x.id==id);
 async function pickMusic(inp){const f=inp.files[0];if(!f)return;$('mn').textContent='uploading\u2026';const r=await upload(f);inp.value='';music=r.ok?r:null;$('mn').textContent=r.ok?r.name:'none'}
-function startRec(){
+function startRec(ov){
+ const lo=+$('chlo').value||1,hi=+$('chhi').value||512;if(lo<1||hi>512||lo>hi){alert('Channels: from 1 to 512, the first not above the last');return}
  const keys=[...document.querySelectorAll('#live input:checked')].map(c=>{const a=c.dataset.k.split('|'),sel=document.querySelector('#live select[data-s="'+c.dataset.k+'"]');return[a[0],+a[1],sel?sel.value:'']});
  if(!keys.length){alert('Tick at least one universe with live signal');return}
- rcall({action:'start',name:$('nm').value.trim(),keys,audio:music?music.file:'',play_audio:$('pa').checked&&!!music,wait:$('wt').checked})}
+ rcall({action:'start',name:$('nm').value.trim(),keys,audio:music?music.file:'',play_audio:$('pa').checked&&!!music,wait:$('wt').checked,ch_from:lo,ch_to:hi,overdub:ov||'',fps:+$('pf').value||30})}
 const stopRec=()=>rcall({action:'stop'});
 const play=id=>rcall({action:'play',id,fps:+$('pf').value||30,override:$('pm').value=='1',transition:TR()});
 const ren=id=>{const n=prompt('Rename recording',find(id).name);if(n!==null&&n.trim())rcall({action:'rename',id,name:n})};
+const renL=(id,l)=>{const x=find(id).layers.find(y=>y.id==l),n=prompt('Rename layer',x.name);if(n!==null&&n.trim())rcall({action:'layer_rename',id,layer:l,name:n})};
+const delL=(id,l)=>{const x=find(id).layers.find(y=>y.id==l);if(confirm('Delete the layer "'+x.name+'" (channels '+x.lo+'\u2013'+x.hi+') from this recording?'))rcall({action:'layer_delete',id,layer:l})};
 const del=id=>confirm('Delete "'+find(id).name+'" and its music?')&&rcall({action:'delete',id});
 function expRec(id){const r=find(id);let m=0;if(r.audio_name)m=confirm('Include the music file ('+r.audio_name+') in the export?')?1:0;location.href='/api/recexport?id='+encodeURIComponent(id)+'&music='+m}
 async function impRec(inp){const f=inp.files[0];if(!f)return;$('impm').textContent='importing\u2026';
@@ -1814,20 +2092,21 @@ async function poll(){try{
  const ls=s.rx.map(x=>x.iface+'/'+x.uni+'/'+x.senders.map(z=>z.src+z.name).join(',')+x.name).join('|')+UF();
  if(ls!==liveSig){liveSig=ls;$('live').innerHTML=s.rx.map((x,i)=>`<div class=row><label class=ck style="margin:0"><input type=checkbox data-k="${x.iface}|${x.uni}" ${chk[x.iface+'|'+x.uni]===false?'':'checked'} onchange="chk[this.dataset.k]=this.checked"> <b>${x.iface} u${fmtU(x.uni)}</b></label>${x.senders.length>1?`<select data-s="${x.iface}|${x.uni}" title="Several devices send to this universe: pick one" onchange="chkS[this.dataset.s]=this.value">${x.senders.map(z=>`<option ${(chkS[x.iface+'|'+x.uni]||x.senders[0].src)==z.src?'selected':''}>${z.src}</option>`).join('')}</select>`:''}<i class=d id=ld${i}></i><span class=u id=lt${i}></span></div>`).join('')||'<span class=u>no incoming Art-Net right now</span>'}
  s.rx.forEach((x,i)=>{const d=$('ld'+i);if(!d)return;d.className='d '+(x.age<2?'on':'err');$('lt'+i).textContent=x.src+' \u00b7 '+x.fps+'/s'+(x.age>=2?' \u00b7 no signal':'')});
- if(rec.active&&rec.armed){if(recUi!=='armed'){recUi='armed';$('recui').innerHTML='<i class="d on"></i> <b>Armed</b> <span class=u>\u00b7 waiting for the first change in the selected universes\u2026</span> <button class=pri style="margin-left:12px" onclick="rcall({action:\'cancel\'})">Cancel</button>'}}
+ if(rec.active&&rec.armed){if(recUi!=='armed'){recUi='armed';$('recui').innerHTML='<i class="d on"></i> <b>Armed</b> <span class=u>\u00b7 waiting for the first change in the selected channels\u2026 (the show starts with it)</span> <button class=pri style="margin-left:12px" onclick="rcall({action:\'cancel\'})">Cancel</button>'}}
  else if(rec.active){if(recUi!=='rec'){recUi='rec';$('recui').innerHTML='<i class="d err"></i> <b id=rt></b> <span class=u id=ri></span> <button class=pri style="margin-left:12px" onclick="stopRec()">&#9632; Stop &amp; save</button>'}
-  $('rt').textContent='REC '+mmss(rec.elapsed);$('ri').textContent='\u00b7 '+rec.events+' changes \u00b7 universes '+(fmtUs(rec.unis)||'\u2026')}
+  $('rt').textContent='REC '+mmss(rec.elapsed);$('ri').textContent='\u00b7 '+(rec.overdub?'layer on \u201c'+rec.overdub+'\u201d \u00b7 ':'')+'ch '+rec.lo+'\u2013'+rec.hi+' \u00b7 '+rec.events+' changes \u00b7 universes '+(fmtUs(rec.unis)||'\u2026')}
  else if(recUi!=='idle'){recUi='idle';$('recui').innerHTML='<button class=rec onclick="startRec()">&#9679; Record</button>'}
  if(!audioOk)$('pa').parentElement.title='Music playback from here works on Windows only';
  const sig=JSON.stringify(s.recordings)+'|'+JSON.stringify(s.player?[s.player.id,s.player.covers,s.player.override]:0)+UF();
  if(sig!==rSig){rSig=sig;
-  $('pl').innerHTML=s.recordings.map(r=>{const on=s.player&&s.player.id==r.id;return `<div class=pr><div class=t><i class="d ${on?'on':''}"></i><b>${esc(r.name)}</b><span class=u>${r.created} \u00b7 ${mmss(r.dur)} \u00b7 universes ${fmtUs(r.unis)||'\u2014'} \u00b7 ${r.events} changes \u00b7 ${(r.bytes/1024).toFixed(0)} KB</span><span class=bs>${on?`<button onclick="plStop()">&#9632; Stop</button>`:`<button onclick="play('${r.id}')">&#9654; Play</button>`}</span></div>
+  $('pl').innerHTML=s.recordings.map(r=>{const on=s.player&&s.player.id==r.id;return `<div class=pr><div class=t><i class="d ${on?'on':''}"></i><b>${esc(r.name)}</b><span class=u>${r.created} \u00b7 ${mmss(r.dur)} \u00b7 universes ${fmtUs(r.unis)||'\u2014'} \u00b7 ${r.events} changes \u00b7 ${(r.bytes/1024).toFixed(0)} KB</span>
+  <div class=lys style="flex-basis:100%">${r.layers.map(l=>`<div class=ly><label class=ck style="margin:0" title="Switch this layer on or off"><input type=checkbox ${l.enabled?'checked':''} onchange="rcall({action:'layer_toggle',id:'${r.id}',layer:'${l.id}',enabled:this.checked})"> <b>${esc(l.name)}</b></label><span class=u>channels ${l.lo}\u2013${l.hi} \u00b7 universes ${fmtUs(l.unis)||'\u2014'} \u00b7 ${l.events} changes</span><span class=bs><button onclick="renL('${r.id}','${l.id}')">Rename</button>${r.layers.length>1?`<button onclick="delL('${r.id}','${l.id}')">Delete</button>`:''}</span></div>`).join('')}</div><span class=bs>${on?`<button onclick="plStop()">&#9632; Stop</button>`:`<button onclick="play('${r.id}')">&#9654; Play</button>`}</span></div>
   <div class=m><span class=u>Music:</span><b>${r.audio_name?esc(r.audio_name):'none'}</b><button onclick="attach('${r.id}')">${r.audio_name?'Replace':'Attach'}</button>${r.audio_name?`<button onclick="rcall({action:'remove_audio',id:'${r.id}'})">Remove</button>`:''}
   <label class=ck style="margin:0">Music delay <input type=number step=50 value=${r.delay_ms} onchange="rcall({action:'set_delay',id:'${r.id}',delay_ms:+this.value})"> ms</label><span class=u>(+ = music starts later than the show)</span>
   <span style="flex-basis:100%;height:0"></span>
   <label class=ck style="margin:0"><input type=checkbox ${r.loop?'checked':''} onchange="rcall({action:'set_loop',id:'${r.id}',loop:this.checked})"> Loop</label>
   <label class=ck style="margin:0">Crossfade <input type=number min=0 max=30 step=0.5 value=${r.fade_s} onchange="rcall({action:'set_fade',id:'${r.id}',fade_s:+this.value})"> s</label>
-  <span class=bs><button onclick="ren('${r.id}')">Rename</button><button onclick="expRec('${r.id}')">Export</button><button onclick="del('${r.id}')">Delete</button></span></div></div>`}).join('')||'<span class=u>no recordings yet</span>'}
+  <span class=bs><button onclick="startRec('${r.id}')" title="Play this show with its music and record the ticked universes and channels on top">Add layer</button><button onclick="ren('${r.id}')">Rename</button><button onclick="expRec('${r.id}')">Export</button><button onclick="del('${r.id}')">Delete</button></span></div></div>`}).join('')||'<span class=u>no recordings yet</span>'}
 }catch(e){}setTimeout(poll,500)}
 poll();
 </script></body></html>
@@ -2443,7 +2722,7 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/api/recexport":
             q = parse_qs(u.query)
             rec = next((x for x in recordings if x["id"] == q.get("id", [""])[0]), None)
-            if not rec or not os.path.exists(os.path.join(REC_DIR, rec["file"])):
+            if not rec or not os.path.exists(os.path.join(REC_DIR, rec_layers(rec)[0]["file"])):
                 self._send(json.dumps({"error": "recording not found"}))
             else:
                 f, size = rec_export(rec, q.get("music", ["0"])[0] == "1")
