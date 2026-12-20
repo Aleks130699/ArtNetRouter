@@ -37,7 +37,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: ArtNetRouter-Windows
           path: dist
@@ -47,4 +47,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         shell: pwsh
-        run: gh release upload "$env:RELEASE_TAG" dist/ArtNetRouter.exe --clobber
+        run: |
+          Copy-Item dist/ArtNetRouter.exe dist/ArtNetRouter-Windows.exe
+          gh release upload "$env:RELEASE_TAG" dist/ArtNetRouter-Windows.exe --clobber
