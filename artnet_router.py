@@ -1880,7 +1880,7 @@ def adapter_action(req):
     return {"ok": True, "cfg": cfg, "name": name}
 
 
-VIEWER = r"""<!doctype html><html lang=en><head><meta charset=utf-8>
+VIEWER = r"""<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=/favicon.ico type=image/x-icon>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>DMX viewer</title>
 <style>
 :root{--bg:#e9edf1;--fg:#151a20;--panel:#fafbfc;--line:#c3cbd3;--sig:#c98400;--dim:#6b7783;--bad:#c0392b}
@@ -1989,7 +1989,7 @@ if(OUT!==null)$('snb').style.display='none';
 if(PID){$('rtl').style.display='none';$('snb').style.display='none';title();loadPreset()}else{title();tick();loadUnis()}
 </script></body></html>"""
 
-RECORDER_PAGE = r"""<!doctype html><html lang=en><head><meta charset=utf-8>
+RECORDER_PAGE = r"""<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=/favicon.ico type=image/x-icon>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>Art-Net recorder</title>
 <style>
 :root{--bg:#e9edf1;--fg:#151a20;--panel:#fafbfc;--line:#c3cbd3;--sig:#c98400;--dim:#6b7783;--bad:#c0392b}
@@ -2112,7 +2112,7 @@ poll();
 </script></body></html>
 """
 
-PRESETS_PAGE = r"""<!doctype html><html lang=en><head><meta charset=utf-8>
+PRESETS_PAGE = r"""<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=/favicon.ico type=image/x-icon>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>Art-Net presets</title>
 <style>
 :root{--bg:#e9edf1;--fg:#151a20;--panel:#fafbfc;--line:#c3cbd3;--sig:#c98400;--dim:#6b7783;--bad:#c0392b}
@@ -2204,7 +2204,7 @@ poll();
 </script></body></html>
 """
 
-SETTINGS_PAGE = r"""<!doctype html><html lang=en><head><meta charset=utf-8>
+SETTINGS_PAGE = r"""<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=/favicon.ico type=image/x-icon>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>Art-Net Router settings</title>
 <style>
 :root{--bg:#e9edf1;--fg:#151a20;--panel:#fafbfc;--line:#c3cbd3;--sig:#c98400;--dim:#6b7783;--bad:#c0392b}
@@ -2345,7 +2345,7 @@ async function saveSettings(){
  setInterval(async()=>{try{const t=await(await fetch('/api/state')).json();if(t.web)webShow(t.web)}catch(e){}},2000)})();
 </script></body></html>"""
 
-PLAY_PAGE = r"""<!doctype html><html lang=en><head><meta charset=utf-8>
+PLAY_PAGE = r"""<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=/favicon.ico type=image/x-icon>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>Art-Net Router play</title>
 <style>
 :root{--bg:#e9edf1;--fg:#151a20;--panel:#fafbfc;--line:#c3cbd3;--sig:#c98400;--dim:#6b7783;--bad:#c0392b}
@@ -2431,7 +2431,7 @@ async function poll(){try{
 poll();
 </script></body></html>"""
 
-PAGE = r"""<!doctype html><html lang=en><head><meta charset=utf-8>
+PAGE = r"""<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=/favicon.ico type=image/x-icon>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>Art-Net Router</title>
 <style>
 :root{--bg:#e9edf1;--fg:#151a20;--panel:#fafbfc;--line:#c3cbd3;--sig:#c98400;--dim:#6b7783;--bad:#c0392b}
@@ -2673,7 +2673,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self._auth_ok():
             return self._deny()
         u = urlparse(self.path)
-        if u.path == "/api/state":
+        if u.path == "/favicon.ico":
+            try:
+                with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "artnet_router.ico"), "rb") as icon:
+                    self._send(icon.read(), "image/x-icon")
+            except OSError:
+                self.send_error(404)
+        elif u.path == "/api/state":
             st = state()
             st["web"]["local"] = self._is_local()
             self._send(json.dumps(st))

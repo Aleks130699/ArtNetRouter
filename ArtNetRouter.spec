@@ -5,7 +5,7 @@ a = Analysis(
     ['artnet_router.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('artnet_router.ico', '.')],
     hiddenimports=['pystray._win32'],
     hookspath=[],
     hooksconfig={},

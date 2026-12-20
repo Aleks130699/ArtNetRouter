@@ -1,5 +1,7 @@
 # Art-Net Router
 
+English | [Русский](README.ru.md)
+
 A small Art-Net router with a web interface. It receives Art-Net on one or more local interfaces and forwards each universe as **unicast** to the node you choose, with its own output rate per route. It also discovers nodes, records and plays back shows, and keeps your routes working when a node changes IP (for example Wi-Fi to Ethernet).
 
 The core is a single Python file and uses only the standard library.
@@ -56,6 +58,8 @@ The configuration is stored in `artnet_router.json` next to the script. When pac
 
 To build a standalone `ArtNetRouter.exe`, run `build_exe.bat`.
 
+GitHub Actions also builds the Windows executable on pushes and pull requests; download it from the workflow run's artifacts. Publishing a release through GitHub builds the release tag and attaches the executable to that release. The workflow can also be started manually from the Actions tab.
+
 ## Ports
 
 | Port | Use |
@@ -82,4 +86,4 @@ When network access is enabled, anyone who can open the page can control everyth
 
 ## License
 
-Add a license of your choice.
+This project is licensed under the [MIT License](https://opensource.org/license/mit).
