@@ -87,3 +87,5 @@ When network access is enabled, anyone who can open the page can control everyth
 ## License
 
 This project is licensed under the [MIT License](https://opensource.org/license/mit).
+
+MIT allows the project to be freely used, copied, modified, and distributed, including for commercial use, provided that the copyright notice and license text are retained. The software is provided “as is,” without warranties.
